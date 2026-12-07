@@ -60,9 +60,11 @@ Pipeline (mirrors dt_st_pipeline_eval() 1:1):
 5. Chromaticity ratio scaling: x = ratio * Y
 5b. Chroma contrast: independent sigmoid on the CIE-xz offset from white
     (X/Z axes only, Y untouched), applied before the spectral gamut roll-off
+5c. Highlight hue rotation in CIE xz, before the spectral gamut so its
+    roll-off absorbs any excursion
 6. Spectral gamut: film-like chromaticity roll-off in CIE xy
 7. XYZ -> output RGB via output matrix
-8. Abney hue rotation + highlight desaturation
+8. Highlight desaturation toward white
 9. Vibrance (saturation with high-sat protection)
 10. Chromatic contrast (luminance-adaptive mid-tone saturation boost)
 11. Gamut compression safety net + optional output gamut protection
@@ -607,6 +609,92 @@ float[2] st_spectral_gamut(float x_tm, float z_tm, float y_tm,
     return res;
 }
 
+/* Highlight hue rotation in CIE xz, around the white point and at constant Y.
+   Mirrors st_hl_hue_rotate_xz() in src/iop/3dcf.c: the rotation fades in with
+   the tone-mapped luminance (smoothstep from HL_ROTATION_LO to
+   HL_ROTATION_HI) and is applied before st_spectral_gamut(), whose soft
+   roll-off absorbs any excursion. The maximum angle stays at 1 rad here
+   instead of the module's 0.4 rad, so existing ART settings keep their
+   amplitude. */
+const float HL_ROTATION_MAX = 1.0;
+const float HL_ROTATION_LO = 0.55;
+const float HL_ROTATION_HI = 0.95;
+
+float[2] st_hl_hue_rotate_xz(float x_tm, float z_tm, float y_tm,
+                             float white_x_ratio, float white_z_ratio,
+                             float rotation)
+{
+    float res[2] = { x_tm, z_tm };
+
+    if (y_tm <= 0.0) {
+        return res;
+    }
+    if (!isfinite_f(x_tm) || !isfinite_f(z_tm)) {
+        return res;
+    }
+
+    float sum = x_tm + y_tm + z_tm;
+    if (sum <= 0.0) {
+        return res;
+    }
+    float cie_x = x_tm / sum;
+    float cie_z = z_tm / sum;
+
+    float wy = 1.0;
+    float wsum = white_x_ratio + wy + white_z_ratio;
+    float white_cie_x = white_x_ratio / wsum;
+    float white_cie_z = white_z_ratio / wsum;
+
+    float dx = cie_x - white_cie_x;
+    float dz = cie_z - white_cie_z;
+    float chroma = sqrt(dx * dx + dz * dz);
+    if (!(chroma > 1e-6)) {
+        return res;
+    }
+
+    float t = st_fmin(st_fmax((y_tm - HL_ROTATION_LO)
+                              / (HL_ROTATION_HI - HL_ROTATION_LO), 0.0), 1.0);
+    float weight = t * t * (3.0 - 2.0 * t);
+    if (weight <= 0.0) {
+        return res;
+    }
+
+    float angle = rotation * HL_ROTATION_MAX * weight;
+    float ca = cos(angle);
+    float sa = sin(angle);
+    if (!isfinite_f(ca) || !isfinite_f(sa)) {
+        return res;
+    }
+
+    float dx_rot = dx * ca - dz * sa;
+    float dz_rot = dx * sa + dz * ca;
+
+    /* Triangle-edge guard: the rotated chroma may not cross x+z=1, where y
+       would reach zero. The spectral locus is left to st_spectral_gamut(). */
+    float y_white = 1.0 - white_cie_x - white_cie_z;
+    float dir_sum = (dx_rot + dz_rot) / chroma;
+    if (dir_sum > 0.0) {
+        float max_dist = 0.999 * y_white / dir_sum;
+        if (chroma > max_dist) {
+            float scale = max_dist / chroma;
+            dx_rot = dx_rot * scale;
+            dz_rot = dz_rot * scale;
+        }
+    }
+
+    float x_new = white_cie_x + dx_rot;
+    float z_new = white_cie_z + dz_rot;
+    float y_new = 1.0 - x_new - z_new;
+    if (!(y_new > 0.0)) {
+        return res;
+    }
+
+    float scale_y = y_tm / y_new;
+    res[0] = x_new * scale_y;
+    res[1] = z_new * scale_y;
+    return res;
+}
+
 /* Independent sigmoid contrast on the CIE-xz offset from white, applied
    BEFORE st_spectral_gamut() so its knee compression absorbs any excursion
    this creates. Operates on chroma normalized by the spectral locus radius
@@ -910,6 +998,16 @@ void ART_main(varying float r, varying float g, varying float b,
         x_tm = cc[0];
         z_tm = cc[1];
 
+        /* Highlight hue rotation in CIE xz, before the spectral gamut so its
+           soft roll-off absorbs any excursion. */
+        if (c_hl_rotation != 0.0) {
+            float hr[2] = st_hl_hue_rotate_xz(x_tm, z_tm, y_tm,
+                                              WHITE_X_RATIO, WHITE_Z_RATIO,
+                                              c_hl_rotation);
+            x_tm = hr[0];
+            z_tm = hr[1];
+        }
+
         float sg[2] = st_spectral_gamut(x_tm, z_tm, y_tm, WHITE_X_RATIO,
                                         WHITE_Z_RATIO, c_knee, c_steep);
         x_tm = sg[0];
@@ -919,41 +1017,6 @@ void ART_main(varying float r, varying float g, varying float b,
         rgb[0] = OUTPUT_MATRIX[0] * x_tm + OUTPUT_MATRIX[1] * y_tm + OUTPUT_MATRIX[2] * z_tm;
         rgb[1] = OUTPUT_MATRIX[3] * x_tm + OUTPUT_MATRIX[4] * y_tm + OUTPUT_MATRIX[5] * z_tm;
         rgb[2] = OUTPUT_MATRIX[6] * x_tm + OUTPUT_MATRIX[7] * y_tm + OUTPUT_MATRIX[8] * z_tm;
-
-        /* Abney hue rotation tied to SSTS compression ratio */
-        if (c_hl_rotation != 0.0 && y_abs > 1e-10) {
-            float compression = st_fmin(y_tm / (y_abs * exposure_factor), 1.0);
-            float comp_factor = 1.0 - compression;
-            float exp_power = st_fmax(1.0 * (1.0 - st_fabs(c_hl_rotation)), 0.1);
-            float hl_weight = pow(st_fmax(comp_factor, 1e-10), exp_power);
-            float angle = c_hl_rotation * hl_weight;
-            float ca = cos(angle);
-            float sa = sin(angle);
-            if (isfinite_f(ca) && isfinite_f(sa)) {
-                float y = lc[0] * rgb[0] + lc[1] * rgb[1] + lc[2] * rgb[2];
-                float u = rgb[0] - y;
-                float v = rgb[2] - y;
-                float ur = u * ca - v * sa;
-                float vr = u * sa + v * ca;
-
-                float t = 1.0;
-                if (ur > 0.0) t = st_fmin(t, (1.0 - y) / ur);
-                if (ur < 0.0) t = st_fmin(t, -y / ur);
-                if (vr > 0.0) t = st_fmin(t, (1.0 - y) / vr);
-                if (vr < 0.0) t = st_fmin(t, -y / vr);
-                if (lc[1] != 0.0) {
-                    float g_d = -(lc[0] * ur + lc[2] * vr) / lc[1];
-                    if (g_d > 0.0) t = st_fmin(t, (1.0 - y) / g_d);
-                    if (g_d < 0.0) t = st_fmin(t, -y / g_d);
-                }
-                t = st_fmax(t, 0.0);
-                rgb[0] = y + t * ur;
-                rgb[2] = y + t * vr;
-                if (lc[1] != 0.0) {
-                    rgb[1] = y - (lc[0] / lc[1]) * t * ur - (lc[2] / lc[1]) * t * vr;
-                }
-            }
-        }
 
         /* Highlight desaturation */
         float y_exposed = y_abs * exposure_factor;
